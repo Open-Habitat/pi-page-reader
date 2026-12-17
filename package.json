@@ -1,20 +1,44 @@
 {
   "name": "@open-habitat/pi-page-reader",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Read JavaScript-rendered web pages locally in sandboxed Chromium from Pi",
   "type": "module",
   "license": "MIT",
-  "repository": { "type": "git", "url": "https://github.com/Open-Habitat/pi-page-reader.git" },
-  "keywords": ["pi-package", "web", "page-reader"],
-  "files": ["extension.mjs", "LICENSE", "README.md", "CHANGELOG.md"],
-  "pi": { "extensions": ["./extension.mjs"] },
-  "scripts": { "test": "node --test test/*.test.mjs" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Open-Habitat/pi-page-reader.git"
+  },
+  "keywords": [
+    "pi-package",
+    "web",
+    "page-reader"
+  ],
+  "files": [
+    "extension.mjs",
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./extension.mjs"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
   "dependencies": {
     "@mozilla/readability": "0.6.0",
-    "playwright-core": "1.58.0",
+    "playwright-core": "1.66.0",
     "turndown": "7.2.0"
   },
-  "devDependencies": { "@earendil-works/pi-coding-agent": "1.5.2" },
-  "engines": { "node": ">=22" },
-  "os": ["linux"]
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.5.2"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "os": [
+    "linux"
+  ]
 }

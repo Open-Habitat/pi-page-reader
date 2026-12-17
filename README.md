@@ -11,7 +11,7 @@ works for your account. Linux is required because the proxy checks connection
 ownership through `/proc/self/net/tcp`; other operating systems are not supported.
 
 ```sh
-pi install git:github.com/Open-Habitat/pi-page-reader@v0.1.0
+pi install git:github.com/Open-Habitat/pi-page-reader@v0.2.0
 ```
 
 Choose an existing Chromium executable explicitly:
@@ -21,11 +21,11 @@ export PI_PAGE_READER_EXECUTABLE_PATH=/absolute/path/to/chromium
 pi
 ```
 
-Without that variable, the extension uses Playwright 1.58.0's default headless
+Without that variable, the extension uses Playwright 1.66.0's default headless
 Chromium shell in its browser cache. Install that version's browser separately:
 
 ```sh
-npx playwright-core@1.58.0 install chromium-headless-shell
+npx playwright-core@1.66.0 install chromium-headless-shell
 ```
 
 Playwright honors `PLAYWRIGHT_BROWSERS_PATH` when you use a custom cache. Browser
@@ -75,18 +75,26 @@ This does not isolate the extension from other code running as your Unix user.
 
 ## Host integration
 
-Hosts can import `registerPageReader(pi, { browserDirectory, sandboxHint })`.
-`browserDirectory` selects a host-managed Playwright headless-shell directory and
-takes precedence over the executable environment variable; it never falls back
-to an unpinned browser. `sandboxHint` appends host-specific administrator guidance
-to the generic refusal. Neither option changes the sandbox or network policy.
-Open Habitat supplies its locked browser and its own AppArmor guidance this way.
+Hosts should import `registerHostPageReader` and supply an absolute
+`executablePath` and `minimumBrowserVersion`. It always uses a fresh browser
+per read and never falls back to a cache or an environment override. Hosts
+that keep their own Playwright cache can instead use `registerPageReader`.
+An absolute `executablePath` selects the host's Chrome or Chromium and takes
+precedence over `browserDirectory` and the executable environment variable.
+`browserDirectory` selects a host-managed Playwright headless-shell directory
+and takes precedence over the environment variable. Neither option falls back
+when the chosen browser is unavailable. With `freshBrowser: true`, each read
+gets its own headless process and temporary profile. The page context's proxy
+forwards only the read's permitted traffic, while Chrome's background proxy
+forwards nothing. `minimumBrowserVersion` rejects an older running browser
+before navigation. `sandboxHint` appends host-specific administrator
+guidance to the generic refusal. The sandbox and network policy apply in every mode.
 
 ## Development
 
 ```sh
 npm ci --ignore-scripts
-npx playwright-core@1.58.0 install chromium-headless-shell
+npx playwright-core@1.66.0 install chromium-headless-shell
 npm test
 ```
 
@@ -95,7 +103,9 @@ credentials. Direct extraction/network tests may use an unsandboxed browser
 against those fixtures only. Native Pi tests exercise the actual extension and
 accept either sandboxed rendering or the explicit refusal; set
 `PI_PAGE_READER_REQUIRE_SANDBOX=1` to require successful sandboxed rendering.
-`PI_PAGE_READER_TEST_PACKAGE=git:github.com/Open-Habitat/pi-page-reader@v0.1.0`
+Set `PI_PAGE_READER_TEST_HOST_CHROME=/opt/google/chrome/chrome` to run the
+browser suite and fresh-profile check against sandboxed host Chrome instead.
+`PI_PAGE_READER_TEST_PACKAGE=git:github.com/Open-Habitat/pi-page-reader@v0.2.0`
 checks installation and manifest discovery in a disposable Pi home.
 
 ## Attribution and license

@@ -26,9 +26,10 @@
 import { createRequire } from 'node:module';
 import { lookup } from 'node:dns/promises';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
-import { networkInterfaces } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
 export const limits = {
@@ -159,9 +160,11 @@ async function resolve(host) {
 
 // The read's forward proxy. `allowLocal` is decided from the agent's own URL;
 // `isLocal` is replaceable for tests, whose servers all live on loopback.
-export async function egress({ allowLocal, maxBytes, isLocal = localAddress }) {
+export async function egress({ allowLocal, maxBytes, isLocal = localAddress, denyAll = false }) {
 	const sockets = new Set();
 	const state = { bytes: 0, oversize: false, refused: new Set() };
+	let stopped = false;
+	const stop = () => { stopped = true; for (const s of sockets) s.destroy(); };
 	const count = n => {
 		state.bytes += n;
 		if (state.bytes > maxBytes && !state.oversize) {
@@ -172,10 +175,10 @@ export async function egress({ allowLocal, maxBytes, isLocal = localAddress }) {
 	const track = s => { sockets.add(s); s.on('close', () => sockets.delete(s)); return s; };
 	// The checked address to connect to, or undefined when the host is refused.
 	const target = async host => {
-		if (state.oversize) return undefined;
+		if (denyAll || stopped || state.oversize) return undefined;
 		let addresses;
 		try { addresses = await resolve(host); } catch { return undefined; }
-		if (addresses.length === 0) return undefined;
+		if (stopped || addresses.length === 0) return undefined;
 		if (!allowLocal && addresses.some(isLocal)) {
 			state.refused.add(host);
 			return undefined;
@@ -189,7 +192,7 @@ export async function egress({ allowLocal, maxBytes, isLocal = localAddress }) {
 		let url;
 		try { url = new URL(req.url); } catch { deny(req.socket, '400 Bad Request'); return; }
 		const ip = url.protocol === 'http:' ? await target(url.hostname) : undefined;
-		if (!ip) { deny(req.socket, '403 Forbidden'); return; }
+		if (stopped || !ip) { deny(req.socket, '403 Forbidden'); return; }
 		const headers = { ...req.headers };
 		delete headers['proxy-authorization'];
 		delete headers['proxy-connection'];
@@ -208,7 +211,7 @@ export async function egress({ allowLocal, maxBytes, isLocal = localAddress }) {
 		const host = req.url.slice(0, at);
 		const port = Number(req.url.slice(at + 1));
 		const ip = Number.isInteger(port) && port > 0 && port < 65536 ? await target(host) : undefined;
-		if (!ip) { deny(client, '403 Forbidden'); return; }
+		if (stopped || !ip) { deny(client, '403 Forbidden'); return; }
 		const up = track(net.connect(port, ip, () => {
 			client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
 			if (head.length) up.write(head);
@@ -221,15 +224,16 @@ export async function egress({ allowLocal, maxBytes, isLocal = localAddress }) {
 	server.on('connection', socket => {
 		track(socket);
 		socket.on('error', () => {});
-		if (socketOwner(socket.remotePort, server.address().port) !== process.getuid()) socket.destroy();
+		if (stopped || socketOwner(socket.remotePort, server.address().port) !== process.getuid()) socket.destroy();
 	});
 	server.on('clientError', (e, socket) => socket.destroy());
 	await new Promise((ok, fail) => server.listen(0, '127.0.0.1', ok).once('error', fail));
 	return {
 		state,
 		proxy: { server: `http://127.0.0.1:${server.address().port}`, bypass: '<-loopback>' },
+		stop,
 		close: () => {
-			for (const s of sockets) s.destroy();
+			stop();
 			server.closeAllConnections();
 			return new Promise(ok => server.close(() => ok()));
 		},
@@ -237,7 +241,20 @@ export async function egress({ allowLocal, maxBytes, isLocal = localAddress }) {
 }
 
 // WebRTC would send UDP past the proxy; it may use only the proxy.
-export const launchArgs = ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp'];
+export const launchArgs = [
+	'--force-webrtc-ip-handling-policy=disable_non_proxied_udp', // older Chromium
+	'--webrtc-ip-handling-policy=disable_non_proxied_udp',       // current Chrome
+];
+
+export function browserOptions(executablePath, timeout, proxy, browserHome) {
+	return {
+		executablePath, headless: true, chromiumSandbox: true, timeout: Math.min(timeout, 20_000), proxy,
+		// Don't inherit agent secrets, user certificate stores or crash state.
+		env: browserHome ? { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: browserHome, TMPDIR: browserHome,
+			CHROME_CONFIG_HOME: browserHome, XDG_CONFIG_HOME: browserHome, XDG_CACHE_HOME: browserHome } : undefined,
+		args: proxy ? [...launchArgs, '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--disable-quic'] : launchArgs,
+	};
+}
 
 // Not a page Chromium shows: it downloads these.
 function notAPage(type, length) {
@@ -252,7 +269,7 @@ function short(message) {
 // Reads one page. `browser` is a launched Playwright browser; `sources` holds
 // the Readability and Turndown script texts. Throws with a message for the
 // agent when the page cannot be read.
-export async function readPage(browser, sources, params, signal, { isLocal = localAddress } = {}) {
+export async function readPage(browser, sources, params, signal, { isLocal = localAddress, launchBrowser } = {}) {
 	let target;
 	try { target = new URL(params.url); } catch { throw new Error(`Not a URL: ${params.url}`); }
 	if (target.protocol !== 'http:' && target.protocol !== 'https:') throw new Error('Only http and https URLs can be read.');
@@ -274,13 +291,31 @@ export async function readPage(browser, sources, params, signal, { isLocal = loc
 	// Every address, not some: a name that is half public and half local
 	// stays refused, so a public page cannot unlock the host with it.
 	const out = await egress({ allowLocal: addresses.every(isLocal), maxBytes: limits.maxBytes, isLocal });
-	let context;
-	const close = async () => { await context?.close().catch(() => {}); await out.close(); };
-	const timer = setTimeout(close, seconds * 1000 + 2000);
-	signal?.addEventListener('abort', close, { once: true });
+	let context, dedicated, background, browserHome, closing;
+	const stop = () => {
+		// Cut traffic immediately but hold the proxy ports until Chrome exits;
+		// another read must not acquire either port while Chrome can use it.
+		out.stop();
+		background?.stop();
+		// Playwright bounds a locally launched browser's graceful close and
+		// falls back to killing it. Don't wait for its context to close first.
+		closing ??= launchBrowser ? dedicated?.close().catch(() => {}) : context?.close().catch(() => {});
+	};
+	const timer = setTimeout(stop, seconds * 1000 + 2000);
+	signal?.addEventListener('abort', stop, { once: true });
 	try {
 		cancelled();
-		context = await browser.newContext({
+		if (launchBrowser) {
+			// The browser process has no egress. Only the read's context gets
+			// a proxy that forwards traffic, never Chrome background services.
+			background = await egress({ denyAll: true });
+			browserHome = await mkdtemp(join(tmpdir(), 'rc-'));
+			cancelled();
+			dedicated = await launchBrowser(background.proxy, remaining(), browserHome);
+			if (Date.now() >= deadline) throw new Error(`The browser did not start within ${seconds} s.`);
+		}
+		cancelled();
+		context = await (dedicated ?? browser).newContext({
 			acceptDownloads: false,
 			serviceWorkers: 'block',
 			viewport: { width: 1280, height: 800 },
@@ -291,6 +326,12 @@ export async function readPage(browser, sources, params, signal, { isLocal = loc
 		// Popups would load more of the same site's pages within the budget.
 		context.on('page', p => { if (p !== page) p.close().catch(() => {}); });
 		let response = null;
+		let navigation;
+		page.on('request', r => {
+			if (!r.isNavigationRequest()) return;
+			// Playwright may not have the frame yet on a navigation request.
+			try { if (r.frame() === page.mainFrame()) navigation = new URL(r.url()); } catch {}
+		});
 		page.on('response', r => {
 			if (r.frame() === page.mainFrame() && r.request().isNavigationRequest()) response = r;
 		});
@@ -304,6 +345,11 @@ export async function readPage(browser, sources, params, signal, { isLocal = loc
 				const headers = await response.allHeaders().catch(() => ({}));
 				const type = (headers['content-type'] ?? '').split(';')[0];
 				if (!/html|xml|^text\//.test(type)) throw notAPage(type, headers['content-length']);
+			}
+			// Full Chrome can report a rejected proxy redirect as a network
+			// error instead of committing the proxy response as a document.
+			if (navigation && out.state.refused.has(navigation.hostname)) {
+				return format({ target, finalUrl: navigation.href, status: 0, type: '', extracted: { markdown: '', links: [] }, refused: [...out.state.refused], seconds, offset, maxChars, screenshot: params.screenshot });
 			}
 			if (e.name !== 'TimeoutError') throw new Error(`Could not open ${target.href}: ${short(e.message)}`);
 			if (!response) throw new Error(`No response from ${target.host} within ${seconds} s.`);
@@ -322,6 +368,8 @@ export async function readPage(browser, sources, params, signal, { isLocal = loc
 		const headers = response ? await response.allHeaders().catch(() => ({})) : {};
 		const type = (headers['content-type'] ?? '').split(';')[0].trim();
 		const status = response ? response.status() : 0;
+		// Full Chrome can embed an inline PDF rather than start a download.
+		if (type.toLowerCase() === 'application/pdf') throw notAPage(type, headers['content-length']);
 		let stop;
 		const extracted = await Promise.race([
 			page.evaluate(extractor(sources.readability, sources.turndown, offset + maxChars)),
@@ -338,8 +386,11 @@ export async function readPage(browser, sources, params, signal, { isLocal = loc
 		throw e;
 	} finally {
 		clearTimeout(timer);
-		signal?.removeEventListener('abort', close);
-		await close();
+		signal?.removeEventListener('abort', stop);
+		stop(); // also covers a browser that finished launching after abort
+		await closing;
+		await Promise.all([out.close(), background?.close()]);
+		if (browserHome) await rm(browserHome, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
 	}
 }
 
@@ -435,44 +486,74 @@ export default function (pi) {
 	registerPageReader(pi);
 }
 
-// Hosts may pin their own browser directory and append setup guidance without
-// changing the sandbox or egress policy. Plain Pi uses Playwright's browser
-// cache unless the person supplies an explicit executable.
-export function registerPageReader(pi, { browserDirectory, sandboxHint = '' } = {}) {
+// An explicit host entry point cannot silently run on a pre-0.2 package.
+export function registerHostPageReader(pi, { executablePath, minimumBrowserVersion, sandboxHint }) {
+	if (!executablePath || !minimumBrowserVersion) throw new Error('Host page reader requires an executable path and minimum browser version.');
+	registerPageReader(pi, { executablePath, minimumBrowserVersion, sandboxHint, freshBrowser: true });
+}
+
+const versionParts = version => /^\d+\.\d+\.\d+\.\d+$/.test(version) ? version.split('.').map(Number) : null;
+function meetsMinimum(version, minimum) {
+	const actual = versionParts(version);
+	const floor = versionParts(minimum);
+	if (!actual || !floor) return false;
+	for (let i = 0; i < floor.length; i++) {
+		if (actual[i] !== floor[i]) return actual[i] > floor[i];
+	}
+	return true;
+}
+
+// Hosts may select an executable and a fresh browser per read without changing
+// the sandbox or egress policy. Plain Pi still uses the shared browser.
+export function registerPageReader(pi, { executablePath: hostExecutable, browserDirectory, freshBrowser = false, minimumBrowserVersion, sandboxHint = '' } = {}) {
 	const require = createRequire(import.meta.url);
 	const slots = semaphore(limits.concurrent);
 	let sources;
 	let browser;
 	let idle;
+	const dedicated = new Set();
+	let stopped = false;
 
-	const launch = async () => {
-		if (browser) {
-			const b = await browser.catch(() => undefined);
-			if (b?.isConnected()) return b;
-		}
-		browser = (async () => {
-			if (process.platform !== 'linux') throw new Error('Page reader requires Linux to verify the proxy connection owner.');
-			const { chromium } = await import('playwright-core');
-			const executablePath = browserDirectory ? headlessShell(browserDirectory) : process.env.PI_PAGE_READER_EXECUTABLE_PATH || undefined;
-			if (executablePath && !isAbsolute(executablePath)) throw new Error('PI_PAGE_READER_EXECUTABLE_PATH must be an absolute path.');
-			try {
-				return await chromium.launch({ executablePath, chromiumSandbox: true, timeout: 20_000, args: launchArgs });
-			} catch (e) {
-				if (/sandbox/i.test(e.message)) {
-					throw new Error('The browser cannot start its sandbox on this host, so pages are not read. Ask the administrator to enable sandboxed Chromium for this executable.' + (sandboxHint ? ' ' + sandboxHint : ''));
-				}
-				throw new Error(`The browser did not start: ${short(e.message)}`);
+	const launch = async (proxy, timeout = 20_000, browserHome) => {
+		if (process.platform !== 'linux') throw new Error('Page reader requires Linux to verify the proxy connection owner.');
+		const { chromium } = await import('playwright-core');
+		if (hostExecutable !== undefined && !isAbsolute(hostExecutable)) throw new Error('The host browser executable must be an absolute path.');
+		const executablePath = hostExecutable ?? (browserDirectory ? headlessShell(browserDirectory) : process.env.PI_PAGE_READER_EXECUTABLE_PATH || undefined);
+		if (executablePath && !isAbsolute(executablePath)) throw new Error('PI_PAGE_READER_EXECUTABLE_PATH must be an absolute path.');
+		let b;
+		try {
+			// Playwright owns the private temporary user data directory and CDP pipe.
+			b = await chromium.launch(browserOptions(executablePath, timeout, proxy, browserHome));
+		} catch (e) {
+			if (/sandbox/i.test(e.message)) {
+				throw new Error('The browser cannot start its sandbox on this host, so pages are not read. Ask the administrator to enable sandboxed Chromium for this executable.' + (sandboxHint ? ' ' + sandboxHint : ''));
 			}
-		})();
-		browser.catch(() => { browser = undefined; });
+			throw new Error(`The browser did not start: ${short(e.message)}`);
+		}
+		if (minimumBrowserVersion && !meetsMinimum(b.version(), minimumBrowserVersion)) {
+			await b.close().catch(() => {});
+			throw new Error(`The browser is below the required version ${minimumBrowserVersion} or its version could not be verified.`);
+		}
+		return b;
+	};
+
+	const shared = async () => {
+		while (browser) {
+			const current = browser;
+			const b = await current.catch(() => undefined);
+			if (b?.isConnected()) return b;
+			if (browser === current) browser = undefined;
+		}
+		browser = launch();
 		return browser;
 	};
 
+	const close = async pending => (await pending?.catch(() => undefined))?.close().catch(() => {});
 	const shutdown = async () => {
 		clearTimeout(idle);
 		const b = browser;
 		browser = undefined;
-		if (b) await (await b.catch(() => undefined))?.close().catch(() => {});
+		await close(b);
 	};
 
 	pi.registerTool({
@@ -488,16 +569,34 @@ export function registerPageReader(pi, { browserDirectory, sandboxHint = '' } = 
 			};
 			await slots.acquire(signal);
 			clearTimeout(idle);
+			let pending;
 			try {
-				return await readPage(await launch(), sources, params, signal);
+				if (!freshBrowser) return await readPage(await shared(), sources, params, signal);
+				return await readPage(undefined, sources, params, signal, {
+					async launchBrowser(proxy, timeout, browserHome) {
+						if (stopped || signal?.aborted) throw new Error('Cancelled.');
+						pending = launch(proxy, timeout, browserHome);
+						dedicated.add(pending);
+						const b = await pending;
+						if (stopped) throw new Error('Cancelled.');
+						return b;
+					},
+				});
 			} finally {
+				if (pending) {
+					await close(pending);
+					dedicated.delete(pending);
+				}
 				slots.release();
-				if (slots.active === 0) {
+				if (!freshBrowser && slots.active === 0) {
 					idle = setTimeout(shutdown, limits.idleMs);
 					idle.unref();
 				}
 			}
 		},
 	});
-	pi.on('session_shutdown', shutdown);
+	pi.on('session_shutdown', async () => {
+		stopped = true;
+		await Promise.all([shutdown(), ...Array.from(dedicated, close)]);
+	});
 }

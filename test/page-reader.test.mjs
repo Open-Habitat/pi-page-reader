@@ -11,7 +11,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-const { readPage, extractor, headlessShell, launchArgs, egress, socketOwner, localAddress } = await import(process.env.PI_PAGE_READER_TEST_MODULE || '../extension.mjs');
+const { readPage, extractor, headlessShell, launchArgs, browserOptions, egress, socketOwner, localAddress } = await import(process.env.PI_PAGE_READER_TEST_MODULE || '../extension.mjs');
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const cli = process.env.PI_PAGE_READER_TEST_CLI || resolve(here, '../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js');
@@ -23,9 +23,12 @@ const extension = process.env.PI_PAGE_READER_TEST_EXTENSION || resolve(here, '..
 // so the direct reads below launch it without one where the host lacks the
 // installation's AppArmor profile.
 const browsers = process.env.PLAYWRIGHT_BROWSERS_PATH || join(homedir(), '.cache/ms-playwright');
-let shell;
-try { shell = headlessShell(browsers); } catch {
-  throw new Error(`no Chromium headless shell under ${browsers}; run npx playwright-core@1.58.0 install chromium-headless-shell`);
+const hostChrome = process.env.PI_PAGE_READER_TEST_HOST_CHROME;
+let executable = hostChrome;
+if (!executable) {
+  try { executable = headlessShell(browsers); } catch {
+    throw new Error(`no Chromium headless shell under ${browsers}; run npx playwright-core@1.66.0 install chromium-headless-shell`);
+  }
 }
 
 const sources = {
@@ -51,6 +54,7 @@ const pages = {
   '/slow': (req, res) => { pending.add(res); res.writeHead(200, { 'content-type': 'text/html' }); res.write('<html><body><h1>Early part</h1><p>' + 'x'.repeat(2048) + '</p>'); },
   '/hang': (req, res) => { pending.add(res); },
   '/report.pdf': (req, res) => { const b = Buffer.alloc(200000, 1); res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': b.length }); res.end(b); },
+  '/attachment.pdf': (req, res) => { res.setHeader('content-disposition', 'attachment; filename=report.pdf'); pages['/report.pdf'](req, res); },
   '/notes.txt': (req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('plain words\nsecond line'); },
   '/long': (req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(`<pre>${'0123456789'.repeat(500)}</pre>`); },
   // The page keeps downloading past the transfer bound.
@@ -86,7 +90,7 @@ let service;
 let stunPort;
 let stunPackets = 0;
 const stun = dgram.createSocket('udp4').on('message', () => { stunPackets++; });
-let browser;
+let browser, extractionProxy, extractionHome;
 // The test's sites all live on loopback; here only 127.0.0.2 counts as this
 // host, so the pages on 127.0.0.1 stand for public sites.
 const isLocal = ip => ip === '127.0.0.2';
@@ -98,18 +102,30 @@ before(async () => {
   stunPort = stun.address().port;
   base = `http://127.0.0.1:${server.address().port}`;
   service = `http://127.0.0.2:${local.address().port}`;
-  browser = await chromium.launch({ executablePath: shell, args: launchArgs });
+  if (hostChrome) {
+    // The extraction-only cases use setContent; no page needs the network.
+    extractionProxy = await egress({ denyAll: true });
+    extractionHome = await mkdtemp(join(tmpdir(), 'extract-'));
+    browser = await chromium.launch(browserOptions(executable, 20_000, extractionProxy.proxy, extractionHome));
+  } else {
+    browser = await chromium.launch({ executablePath: executable, args: launchArgs });
+  }
 });
 
 after(async () => {
   for (const res of pending) res.destroy();
   await browser?.close();
+  await extractionProxy?.close();
+  if (extractionHome) await rm(extractionHome, { recursive: true, force: true });
   server.close();
   local.close();
   stun.close();
 });
 
-const read = (path, params = {}, signal) => readPage(browser, sources, { url: base + path, ...params }, signal, { isLocal });
+const readerOptions = hostChrome ? {
+  isLocal, launchBrowser: (proxy, timeout, home) => chromium.launch(browserOptions(executable, timeout, proxy, home)),
+} : { isLocal };
+const read = (path, params = {}, signal) => readPage(browser, sources, { url: base + path, ...params }, signal, readerOptions);
 const text = r => r.content[0].text;
 
 test('a page that renders its article with JavaScript is read after it rendered', async () => {
@@ -194,7 +210,9 @@ test('a server that never answers fails within the bound', async () => {
 });
 
 test('a download is reported as not a page, a text file is read', async () => {
-  await assert.rejects(read('/report.pdf'), /not a web page \(application\/pdf/);
+  for (const path of ['/report.pdf', '/attachment.pdf']) {
+    await assert.rejects(read(path), /not a web page \(application\/pdf/);
+  }
   const r = await read('/notes.txt');
   assert.equal(r.details.contentType, 'text/plain');
   assert.match(text(r), /plain words\nsecond line/);
@@ -229,7 +247,7 @@ test('a read cancelled before it starts contacts nothing', async () => {
   const controller = new AbortController();
   controller.abort();
   const hits = localHits;
-  await assert.rejects(readPage(browser, sources, { url: service + '/x' }, controller.signal, { isLocal }), /Cancelled/);
+  await assert.rejects(readPage(browser, sources, { url: service + '/x' }, controller.signal, readerOptions), /Cancelled/);
   assert.equal(localHits, hits);
 });
 
@@ -258,7 +276,7 @@ test('a public page cannot reach a service on this host', async () => {
 });
 
 test('the agent may read a service on this host itself', async () => {
-  const r = await readPage(browser, sources, { url: service + '/own' }, undefined, { isLocal });
+  const r = await readPage(browser, sources, { url: service + '/own' }, undefined, readerOptions);
   assert.match(text(r), /LOCAL-SECRET/);
 });
 
@@ -311,11 +329,12 @@ test('Pi offers read_page and the result reaches the model, sandboxed or not at 
   });
   await new Promise(r => provider.listen(0, '127.0.0.1', r));
   try {
+    const explicitExecutable = hostChrome || process.env.PI_PAGE_READER_EXECUTABLE_PATH;
     const env = {
       HOME: home, PATH: process.env.PATH, PI_CODING_AGENT_DIR: home,
       TMPDIR: tmpdir(), PI_OFFLINE: '1', OPENAI_API_KEY: 'synthetic',
       PLAYWRIGHT_BROWSERS_PATH: browsers,
-      ...(process.env.PI_PAGE_READER_EXECUTABLE_PATH ? { PI_PAGE_READER_EXECUTABLE_PATH: process.env.PI_PAGE_READER_EXECUTABLE_PATH } : {}),
+      ...(explicitExecutable ? { PI_PAGE_READER_EXECUTABLE_PATH: explicitExecutable } : {}),
     };
     const packageSource = process.env.PI_PAGE_READER_TEST_PACKAGE;
     if (packageSource) {
@@ -323,7 +342,7 @@ test('Pi offers read_page and the result reaches the model, sandboxed or not at 
         cwd: home, env, timeout: 120000, maxBuffer: 1024 * 1024,
       });
     }
-    const sandboxed = await chromium.launch({ executablePath: process.env.PI_PAGE_READER_EXECUTABLE_PATH || shell, chromiumSandbox: true }).then(b => b.close().then(() => true), () => false);
+    const sandboxed = await chromium.launch({ executablePath: explicitExecutable || executable, chromiumSandbox: true }).then(b => b.close().then(() => true), () => false);
     if (process.env.PI_PAGE_READER_REQUIRE_SANDBOX === '1') assert.ok(sandboxed, 'sandboxed Chromium is required for this run');
     await writeFile(join(home, 'models.json'), JSON.stringify({ providers: { openai: { baseUrl: `http://127.0.0.1:${provider.address().port}/v1` } } }), { mode: 0o600 });
     const child = spawn(process.execPath, [cli, ...(packageSource ? [] : ['--extension', extension]), '--provider', 'openai', '--model', 'gpt-5.5',
